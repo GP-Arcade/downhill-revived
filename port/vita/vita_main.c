@@ -23,6 +23,7 @@
 #include <string.h>
 #include "dhd_render.h"
 #include "gxm_render.h"
+#include "dhd_render_ext.h"
 #include "../host/disc_check.h"
 
 /* ---------------- a 5 x 7 font (this file's own), rows top to bottom, bit 4 = left ---------------- */
@@ -182,9 +183,51 @@ static void text(float x, float y, float size, const char *s, DhdrTexture *font,
     }
     /* textured (1), texture alpha (2), TFX 0 (modulate), alpha test (64): A > 0 passes, else discarded */
     DhdrCommand *k = draw_cmd(first, 1 | 2 | 64, 0, 0, font, ATLAS_W, ATLAS_H);
-    k->constants.atst = 6;          /* GREATER */
+    k->constants.atst = 6;          /* GREATER: A > 0 passes; the rest is discarded (flag 128 off) */
     k->constants.aref = 0;
-    k->constants.flags |= 128;      /* a failed test discards ("keep" = passed) */
+}
+
+/* Writes the display picture and the screen as PPM files beside the log (frame 120), so a run's
+   picture can be checked without a photo. */
+static void save_ppm(const char *path, const uint32_t *px, unsigned w, unsigned h, unsigned stride) {
+    SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+    if (fd < 0) return;
+    char head[32];
+    int n = snprintf(head, sizeof head, "P6\n%u %u\n255\n", w, h);
+    sceIoWrite(fd, head, n);
+    uint8_t *row = malloc(w * 3);
+    for (unsigned y = 0; y < h; y++) {
+        for (unsigned x = 0; x < w; x++) {
+            uint32_t c = px[y * stride + x];
+            row[x * 3] = c & 255; row[x * 3 + 1] = c >> 8 & 255; row[x * 3 + 2] = c >> 16 & 255;
+        }
+        sceIoWrite(fd, row, w * 3);
+    }
+    free(row);
+    sceIoClose(fd);
+}
+static void save_pictures(DhdrNative *n) {
+    uint32_t w = 0, h = 0;
+    if (dhdr_native_read_begin(n, &w, &h) && w && h) {
+        uint32_t *px = malloc(w * h * 4);
+        if (px && dhdr_native_read_finish(n, px)) save_ppm(GXM_DATA "/test-picture.ppm", px, w, h, w);
+        free(px);
+    }
+    /* surface 0 itself (what the draws made, before the scanout), for diagnosis */
+    uint32_t rect[4] = { 0, 0, 640, 448 }, size[2];
+    if (dhdr_native_surface_read_begin(n, 0, rect, size)) {
+        uint32_t *px = malloc(size[0] * size[1] * 4);
+        if (px && dhdr_native_surface_read_finish(n, px)) {
+            save_ppm(GXM_DATA "/test-surface0.ppm", px, size[0], size[1], size[0]);
+            gxm_log("start: surface 0 pixel (100,100) = %08X, (300,220) = %08X", (unsigned)px[100 * size[0] + 100], (unsigned)px[220 * size[0] + 300]);
+        }
+        free(px);
+    }
+    unsigned stride = 0;
+    const uint32_t *screen = gxm_debug_screen(&stride);
+    gxm_log("start: screen pixel (480,272) = %08X", (unsigned)screen[272 * stride + 480]);
+    save_ppm(GXM_DATA "/test-screen.ppm", screen, 960, 544, stride);
+    gxm_log("start: frame 120 saved as test-picture.ppm (%ux%u) and test-screen.ppm", w, h);
 }
 
 int main(void) {
@@ -330,6 +373,7 @@ int main(void) {
                     (unsigned long long)result.draws, (unsigned long long)result.two_pass_draws,
                     (unsigned long long)result.copies, result.shown, result.display_width, result.display_height);
         gxm_present_picture(n);
+        if (frame == 120) save_pictures(n);
         frame++;
         frames_in_second++;
         sceRtcGetCurrentTick((SceRtcTick *)&tick);

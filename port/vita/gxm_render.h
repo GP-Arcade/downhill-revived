@@ -14,5 +14,6 @@ void gxm_present_picture(DhdrNative *n);
 /* One line about the GPU pools, for the log and the start screen. */
 void gxm_memory_line(char *out, unsigned size);
 uint32_t dhdr_device_max_texture(void);
+const uint32_t *gxm_debug_screen(unsigned *stride);
 int dhdr_device_lost(void);
 #endif

@@ -69,6 +69,14 @@ void gxm_log(const char *format, ...) {
 }
 void dhd_host_log(const char *line, size_t bytes) { gxm_log("%.*s", (int)bytes, line); }
 
+/* A GXM call's failure, logged for the first 8 failures of each call site. */
+#define GXM_CHECK(call) do { int r_ = (call); if (r_ < 0) gxm_check_failed(#call, __LINE__, r_); } while (0)
+static void gxm_check_failed(const char *what, int line, int r) {
+    static unsigned short counts[2048];
+    if (line < 2048 && counts[line]++ >= 8) return;
+    gxm_log("gxm: line %d: %.80s returned 0x%08X", line, what, (unsigned)r);
+}
+
 static void log_once(unsigned *seen, unsigned bit, const char *what) {
     if (*seen & bit) return;
     *seen |= bit;
@@ -302,8 +310,7 @@ static const SceGxmProgramParameter *param(const Program *p, const char *name) {
 /* ---------------- the draw program's parameters ---------------- */
 
 static struct {
-    const SceGxmProgramParameter *target, *snap;
-    const SceGxmProgramParameter *flags0, *flags1, *flags2, *fog, *tex, *wrap, *region, *scale, *texdim, *scissor;
+    const SceGxmProgramParameter *draw;
     const SceGxmProgramParameter *blit_map, *blit_dim, *scan_display, *scan_dim;
 } prm;
 
@@ -342,18 +349,7 @@ static int programs_create(void) {
         sceGxmShaderPatcherCreateFragmentProgram(dev.patcher, dev.present_f.id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                                                  SCE_GXM_MULTISAMPLE_NONE, NULL, rect, &dev.present_fp) < 0)
         return 0;
-    prm.target = param(&dev.draw_v, "uTarget");
-    prm.snap = param(&dev.draw_v, "uSnap");
-    prm.flags0 = param(&dev.draw_f, "uFlags0");
-    prm.flags1 = param(&dev.draw_f, "uFlags1");
-    prm.flags2 = param(&dev.draw_f, "uFlags2");
-    prm.fog = param(&dev.draw_f, "uFog");
-    prm.tex = param(&dev.draw_f, "uTex");
-    prm.wrap = param(&dev.draw_f, "uWrap");
-    prm.region = param(&dev.draw_f, "uRegion");
-    prm.scale = param(&dev.draw_f, "uScale");
-    prm.texdim = param(&dev.draw_f, "uTexDim");
-    prm.scissor = param(&dev.draw_f, "uScissor");
+    prm.draw = param(&dev.draw_f, "uDraw");
     prm.blit_map = param(&dev.blit_f, "uMap");
     prm.blit_dim = param(&dev.blit_f, "uSrcDim");
     prm.scan_display = param(&dev.scanout_f, "uDisplay");
@@ -516,14 +512,14 @@ struct DhdrTexture {
 DhdrTexture *dhdr_texture_create(const uint32_t *rgba, uint32_t w, uint32_t h) {
     if (!dev.ready || !w || !h || w > 4096 || h > 4096) return NULL;
     uint32_t stride = ALIGN(w, 8), bytes = stride * h * 4;
-    void *data = pool_alloc(&mainmem, bytes, 16);
+    void *data = pool_alloc(&cdram, bytes, 256);
     if (!data) return NULL;
     for (uint32_t y = 0; y < h; y++) memcpy((uint8_t *)data + y * stride * 4, rgba + y * w, w * 4);
     DhdrTexture *t = calloc(1, sizeof *t);
     t->refs = 1; t->w = w; t->h = h; t->bytes = bytes; t->data = data;
-    sceGxmTextureInitLinear(&t->gxm, data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, w, h, 0);
-    sceGxmTextureSetMinFilter(&t->gxm, SCE_GXM_TEXTURE_FILTER_POINT);
-    sceGxmTextureSetMagFilter(&t->gxm, SCE_GXM_TEXTURE_FILTER_POINT);
+    GXM_CHECK(sceGxmTextureInitLinear(&t->gxm, data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, w, h, 1));
+    GXM_CHECK(sceGxmTextureSetMinFilter(&t->gxm, SCE_GXM_TEXTURE_FILTER_POINT));
+    GXM_CHECK(sceGxmTextureSetMagFilter(&t->gxm, SCE_GXM_TEXTURE_FILTER_POINT));
     sceGxmTextureSetUAddrMode(&t->gxm, SCE_GXM_TEXTURE_ADDR_CLAMP);
     sceGxmTextureSetVAddrMode(&t->gxm, SCE_GXM_TEXTURE_ADDR_CLAMP);
     return t;
@@ -538,7 +534,7 @@ DhdrTexture *dhdr_replace_create(const uint8_t *rgba_mips, uint32_t w, uint32_t 
 void dhdr_texture_retain(DhdrTexture *t) { if (t) __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL); }
 void dhdr_texture_release(DhdrTexture *t) {
     if (!t || __atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL)) return;
-    defer_free(&mainmem, t->data, t->bytes);
+    defer_free(&cdram, t->data, t->bytes);
     free(t);
 }
 
@@ -597,9 +593,11 @@ static int surface_make(Surface *s, uint32_t scale, uint32_t w, uint32_t h, uint
         sceGxmColorSurfaceInit(&n.color, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR,
                                SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,
                                n.w, n.h, n.stride, n.data);
-        sceGxmTextureInitLinearStrided(&n.tex, n.data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, n.w, n.h, n.stride * 4);
-        sceGxmTextureSetMinFilter(&n.tex, SCE_GXM_TEXTURE_FILTER_POINT);
-        sceGxmTextureSetMagFilter(&n.tex, SCE_GXM_TEXTURE_FILTER_POINT);
+        /* plain linear: rows of n.w pixels (a multiple of 32, the same as GXM's ALIGN(w, 8)), so the
+           present can set a filter; GXM refuses filters on strided textures */
+        GXM_CHECK(sceGxmTextureInitLinear(&n.tex, n.data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, n.w, n.h, 1));
+        GXM_CHECK(sceGxmTextureSetMinFilter(&n.tex, SCE_GXM_TEXTURE_FILTER_POINT));
+        GXM_CHECK(sceGxmTextureSetMagFilter(&n.tex, SCE_GXM_TEXTURE_FILTER_POINT));
         sceGxmTextureSetUAddrMode(&n.tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
         sceGxmTextureSetVAddrMode(&n.tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
         SceGxmRenderTargetParams tp;
@@ -654,8 +652,8 @@ void dhdr_native_options(DhdrNative *n, uint32_t flags) { if (n) n->flags = (n->
 /* ---------------- scenes ---------------- */
 
 static void scene_end(DhdrNative *n) {
-    if (n->scene_target < 0) return;
-    sceGxmEndScene(dev.context, NULL, NULL);
+    if (n->scene_target == -1) return;   /* -2 is the display picture's scene, ended here too */
+    GXM_CHECK(sceGxmEndScene(dev.context, NULL, NULL));
     n->scene_target = n->scene_depth = -1;
     n->fp = NULL;
     n->texture = NULL;
@@ -749,13 +747,8 @@ static void draw_uniforms(const DhdrCommand *k, const Surface *t, const Surface 
                           uint32_t out_mode) {
     const DhdrNativeConstants *c = &k->constants;
     uint32_t f = c->flags, T = t->scale ? t->scale : 1;
-    void *vb = NULL, *fb = NULL;
-    sceGxmReserveVertexDefaultUniformBuffer(dev.context, &vb);
-    float target[4] = { (float)t->w / T, (float)t->h / T, c->fog[3], c->mesh_fog[3] };
-    float snap[4] = { (f & 1024) && !(f & 32) && T > 1 ? 1.0f : 0.0f, 0, 0, 0 };
-    sceGxmSetUniformDataF(vb, prm.target, 0, 4, target);
-    sceGxmSetUniformDataF(vb, prm.snap, 0, 4, snap);
-    sceGxmReserveFragmentDefaultUniformBuffer(dev.context, &fb);
+    void *fb = NULL;
+    GXM_CHECK(sceGxmReserveFragmentDefaultUniformBuffer(dev.context, &fb));
     float flags0[4] = { (float)(f & 1), (float)!!(f & 2), (float)(f >> 2 & 3), (float)!!(f & 32) };
     float flags1[4] = { (float)!!(f & 64), (float)(c->atst & 7), (float)!!(f & 128), (float)c->aref };
     float flags2[4] = { (float)!!(f & 16), (float)!!(f & 512), (float)!!(f & 16384), (float)!!(f & 256) };
@@ -772,27 +765,32 @@ static void draw_uniforms(const DhdrCommand *k, const Surface *t, const Surface 
     else if (tex) { tw = (float)tex->w; th = (float)tex->h; }
     float texdim[4] = { tw, th, 1.0f / tw, 1.0f / th };
     float scissor[4] = { (float)k->scissor[0] * T, (float)k->scissor[1] * T, (float)k->scissor[2] * T, (float)k->scissor[3] * T };
-    sceGxmSetUniformDataF(fb, prm.flags0, 0, 4, flags0);
-    sceGxmSetUniformDataF(fb, prm.flags1, 0, 4, flags1);
-    sceGxmSetUniformDataF(fb, prm.flags2, 0, 4, flags2);
-    sceGxmSetUniformDataF(fb, prm.fog, 0, 4, fog);
-    sceGxmSetUniformDataF(fb, prm.tex, 0, 4, texs);
-    sceGxmSetUniformDataF(fb, prm.wrap, 0, 4, wrap);
-    sceGxmSetUniformDataF(fb, prm.region, 0, 4, region);
-    sceGxmSetUniformDataF(fb, prm.scale, 0, 4, scale);
-    sceGxmSetUniformDataF(fb, prm.texdim, 0, 4, texdim);
-    sceGxmSetUniformDataF(fb, prm.scissor, 0, 4, scissor);
+    float block[40];
+    memcpy(block + 0, flags0, 16); memcpy(block + 4, flags1, 16); memcpy(block + 8, flags2, 16);
+    memcpy(block + 12, fog, 16); memcpy(block + 16, texs, 16); memcpy(block + 20, wrap, 16);
+    memcpy(block + 24, region, 16); memcpy(block + 28, scale, 16); memcpy(block + 32, texdim, 16);
+    memcpy(block + 36, scissor, 16);
+    GXM_CHECK(sceGxmSetUniformDataF(fb, prm.draw, 0, 40, block));
 }
 
-static void draw_vertices(const DhdrVertex *v, uint32_t first, uint32_t count) {
+/* native_vertex on the CPU while the vertices are copied for the GPU: GS pixels (x, y) to the
+   target's NDC (target_w x target_h GS pixels), plus the scene-only offset; Z and the rest as they
+   are. The snap of flag 1024 only applies above 1x, which the Vita doesn't use. */
+static void draw_vertices(const DhdrVertex *v, uint32_t first, uint32_t count, float target_w, float target_h,
+                          float offset_x, float offset_y) {
     count -= count % 3;
+    float sx = 2.0f / target_w, sy = -2.0f / target_h, ox = offset_x - 1.0f, oy = offset_y + 1.0f;
     while (count) {
         uint32_t chunk = count > 65535 ? 65535 : count;
-        void *copy = ring_alloc(chunk * sizeof(DhdrVertex));
+        DhdrVertex *copy = ring_alloc(chunk * sizeof(DhdrVertex));
         if (!copy) return;
         memcpy(copy, v + first, chunk * sizeof(DhdrVertex));
-        sceGxmSetVertexStream(dev.context, 0, copy);
-        sceGxmDraw(dev.context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, dev.indices, chunk);
+        for (uint32_t i = 0; i < chunk; i++) {
+            copy[i].x = copy[i].x * sx + ox;
+            copy[i].y = copy[i].y * sy + oy;
+        }
+        GXM_CHECK(sceGxmSetVertexStream(dev.context, 0, copy));
+        GXM_CHECK(sceGxmDraw(dev.context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, dev.indices, chunk));
         first += chunk;
         count -= chunk;
     }
@@ -829,7 +827,9 @@ static void draw_pass(DhdrNative *n, const DhdrPicture *p, const DhdrCommand *k,
     if (x1 <= x0 || y1 <= y0) return;
     sceGxmSetRegionClip(dev.context, SCE_GXM_REGION_CLIP_OUTSIDE, x0, y0, x1 - 1, y1 - 1);
     draw_uniforms(k, t, texsurf, tex, out_mode);
-    draw_vertices(p->vertices, k->first, k->count);
+    uint32_t TT = t->scale ? t->scale : 1;
+    draw_vertices(p->vertices, k->first, k->count, (float)t->w / TT, (float)t->h / TT,
+                  k->constants.fog[3], k->constants.mesh_fog[3]);
 }
 
 /* render.rs's draw_passes on GXM: one pass, or RGB with the factor as A then alpha only. */
@@ -872,8 +872,8 @@ static void rect_draw(uint32_t w, uint32_t h, float x0, float y0, float x1, floa
     float l = x0 / w * 2 - 1, rr = x1 / w * 2 - 1, t = 1 - y0 / h * 2, b = 1 - y1 / h * 2;
     RectVertex q[6] = { { l, t, 0, 0 }, { rr, t, 1, 0 }, { l, b, 0, 1 }, { rr, t, 1, 0 }, { rr, b, 1, 1 }, { l, b, 0, 1 } };
     memcpy(r, q, sizeof q);
-    sceGxmSetVertexStream(dev.context, 0, r);
-    sceGxmDraw(dev.context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, dev.indices, 6);
+    GXM_CHECK(sceGxmSetVertexStream(dev.context, 0, r));
+    GXM_CHECK(sceGxmDraw(dev.context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, dev.indices, 6));
 }
 
 static void blit(DhdrNative *n, int target, const Surface *src, int x, int y, int w, int h, int sx, int sy) {
@@ -889,16 +889,16 @@ static void blit(DhdrNative *n, int target, const Surface *src, int x, int y, in
     sceGxmSetVertexProgram(dev.context, dev.rect_vp);
     sceGxmSetFragmentProgram(dev.context, dev.blit_fp);
     n->fp = NULL;
-    sceGxmSetFragmentTexture(dev.context, 0, &src->tex);
+    GXM_CHECK(sceGxmSetFragmentTexture(dev.context, 0, &src->tex));
     sceGxmSetFrontDepthFunc(dev.context, SCE_GXM_DEPTH_FUNC_ALWAYS);
     sceGxmSetFrontDepthWriteEnable(dev.context, SCE_GXM_DEPTH_WRITE_DISABLED);
     sceGxmSetRegionClip(dev.context, SCE_GXM_REGION_CLIP_OUTSIDE, x0, y0, x1 - 1, y1 - 1);
     void *fb = NULL;
-    sceGxmReserveFragmentDefaultUniformBuffer(dev.context, &fb);
+    GXM_CHECK(sceGxmReserveFragmentDefaultUniformBuffer(dev.context, &fb));
     float map[4] = { (float)(sx - x), (float)(sy - y), (float)T, (float)src->scale };
     float dim[4] = { (float)src->w, (float)src->h, 1.0f / src->w, 1.0f / src->h };
-    sceGxmSetUniformDataF(fb, prm.blit_map, 0, 4, map);
-    sceGxmSetUniformDataF(fb, prm.blit_dim, 0, 4, dim);
+    GXM_CHECK(sceGxmSetUniformDataF(fb, prm.blit_map, 0, 4, map));
+    GXM_CHECK(sceGxmSetUniformDataF(fb, prm.blit_dim, 0, 4, dim));
     rect_draw(t->w, t->h, (float)x0, (float)y0, (float)x1, (float)y1);
 }
 
@@ -992,17 +992,17 @@ static int scan_out(DhdrNative *n, const DhdrPicture *p) {
     if (!scene_begin(n, -2, -1)) return 0;
     sceGxmSetVertexProgram(dev.context, dev.rect_vp);
     sceGxmSetFragmentProgram(dev.context, dev.scanout_fp);
-    sceGxmSetFragmentTexture(dev.context, 0, &src->tex);
+    GXM_CHECK(sceGxmSetFragmentTexture(dev.context, 0, &src->tex));
     sceGxmSetFrontDepthFunc(dev.context, SCE_GXM_DEPTH_FUNC_ALWAYS);
     sceGxmSetFrontDepthWriteEnable(dev.context, SCE_GXM_DEPTH_WRITE_DISABLED);
     sceGxmSetRegionClip(dev.context, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, w - 1, h - 1);
     void *fb = NULL;
-    sceGxmReserveFragmentDefaultUniformBuffer(dev.context, &fb);
+    GXM_CHECK(sceGxmReserveFragmentDefaultUniformBuffer(dev.context, &fb));
     uint32_t S = p->display[8] ? p->display[8] : 1;
     float display[4] = { (float)p->display[3], (float)p->display[4], (float)S, (float)(1u << (p->display[7] & 1)) };
     float dim[4] = { (float)src->w, (float)src->h, 1.0f / src->w, 1.0f / src->h };
-    sceGxmSetUniformDataF(fb, prm.scan_display, 0, 4, display);
-    sceGxmSetUniformDataF(fb, prm.scan_dim, 0, 4, dim);
+    GXM_CHECK(sceGxmSetUniformDataF(fb, prm.scan_display, 0, 4, display));
+    GXM_CHECK(sceGxmSetUniformDataF(fb, prm.scan_dim, 0, 4, dim));
     rect_draw(n->screen.w, n->screen.h, 0, 0, (float)w, (float)h);
     scene_end(n);
     n->display_w = w;
@@ -1043,7 +1043,7 @@ int dhdr_native_picture(DhdrNative *n, const DhdrPicture *p, DhdrPictureResult *
    the whole width) and ends the frame. */
 static void present_frame(DhdrNative *n, int stretch) {
     unsigned back = dev.display_back;
-    sceGxmBeginScene(dev.context, 0, dev.display_target, NULL, NULL, dev.display_sync[back], &dev.display_surface[back], NULL);
+    GXM_CHECK(sceGxmBeginScene(dev.context, 0, dev.display_target, NULL, NULL, dev.display_sync[back], &dev.display_surface[back], NULL));
     sceGxmSetCullMode(dev.context, SCE_GXM_CULL_NONE);
     sceGxmSetViewport(dev.context, DISPLAY_W * 0.5f, DISPLAY_W * 0.5f, DISPLAY_H * 0.5f, -(DISPLAY_H * 0.5f), 0.0f, 1.0f);
     sceGxmSetRegionClip(dev.context, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, DISPLAY_W - 1, DISPLAY_H - 1);
@@ -1054,9 +1054,9 @@ static void present_frame(DhdrNative *n, int stretch) {
        same middle, so only the picture is drawn */
     if (n && n->shown && n->screen.data) {
         SceGxmTexture t = n->screen.tex;
-        sceGxmTextureSetMinFilter(&t, (n->flags & DHDR_NATIVE_POINT_FILTER) ? SCE_GXM_TEXTURE_FILTER_POINT : SCE_GXM_TEXTURE_FILTER_LINEAR);
-        sceGxmTextureSetMagFilter(&t, (n->flags & DHDR_NATIVE_POINT_FILTER) ? SCE_GXM_TEXTURE_FILTER_POINT : SCE_GXM_TEXTURE_FILTER_LINEAR);
-        sceGxmSetFragmentTexture(dev.context, 0, &t);
+        GXM_CHECK(sceGxmTextureSetMinFilter(&t, (n->flags & DHDR_NATIVE_POINT_FILTER) ? SCE_GXM_TEXTURE_FILTER_POINT : SCE_GXM_TEXTURE_FILTER_LINEAR));
+        GXM_CHECK(sceGxmTextureSetMagFilter(&t, (n->flags & DHDR_NATIVE_POINT_FILTER) ? SCE_GXM_TEXTURE_FILTER_POINT : SCE_GXM_TEXTURE_FILTER_LINEAR));
+        GXM_CHECK(sceGxmSetFragmentTexture(dev.context, 0, &t));
         float pw = stretch ? DISPLAY_W : DISPLAY_H * 4.0f / 3.0f, x0 = (DISPLAY_W - pw) * 0.5f;
         RectVertex *r = ring_alloc(6 * sizeof(RectVertex));
         if (r) {
@@ -1064,15 +1064,15 @@ static void present_frame(DhdrNative *n, int stretch) {
             float l = x0 / DISPLAY_W * 2 - 1, rr = (x0 + pw) / DISPLAY_W * 2 - 1;
             RectVertex q[6] = { { l, 1, 0, 0 }, { rr, 1, u1, 0 }, { l, -1, 0, v1 }, { rr, 1, u1, 0 }, { rr, -1, u1, v1 }, { l, -1, 0, v1 } };
             memcpy(r, q, sizeof q);
-            sceGxmSetVertexStream(dev.context, 0, r);
-            sceGxmDraw(dev.context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, dev.indices, 6);
+            GXM_CHECK(sceGxmSetVertexStream(dev.context, 0, r));
+            GXM_CHECK(sceGxmDraw(dev.context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, dev.indices, 6));
         }
     }
     SceGxmNotification done = { dev.notify, ++dev.submitted };
-    sceGxmEndScene(dev.context, NULL, &done);
-    sceGxmPadHeartbeat(&dev.display_surface[back], dev.display_sync[back]);
+    GXM_CHECK(sceGxmEndScene(dev.context, NULL, &done));
+    GXM_CHECK(sceGxmPadHeartbeat(&dev.display_surface[back], dev.display_sync[back]));
     DisplayData dd = { dev.display_data[back] };
-    sceGxmDisplayQueueAddEntry(dev.display_sync[dev.display_front], dev.display_sync[back], &dd);
+    GXM_CHECK(sceGxmDisplayQueueAddEntry(dev.display_sync[dev.display_front], dev.display_sync[back], &dd));
     dev.display_front = back;
     dev.display_back = (back + 1) % DISPLAY_BUFFERS;
 }
@@ -1245,3 +1245,12 @@ void dhdr_startup_end(int code) { (void)code; }
    do nothing here and taiHEN is not linked. */
 void sceShaccCgExtEnableExtensions(void) {}
 void sceShaccCgExtDisableExtensions(void) {}
+
+/* The screen buffer the last present drew into, for a picture of the screen (vita_main.c). */
+const uint32_t *gxm_debug_screen(unsigned *stride) {
+    pthread_mutex_lock(&dev.gpu_lock);
+    sceGxmFinish(dev.context);
+    pthread_mutex_unlock(&dev.gpu_lock);
+    *stride = DISPLAY_STRIDE;
+    return dev.display_data[dev.display_front];
+}
