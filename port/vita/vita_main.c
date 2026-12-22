@@ -282,6 +282,7 @@ int main(void) {
     uint64_t tick0 = 0, tick;
     sceRtcGetCurrentTick((SceRtcTick *)&tick0);
     unsigned frame = 0, fps = 0, frames_in_second = 0;
+    uint64_t picture_us = 0, present_us = 0;
     for (;;) {
         sceCtrlPeekBufferPositive(0, &pad, 1);
         if (pad.buttons & SCE_CTRL_START) break;
@@ -367,12 +368,17 @@ int main(void) {
         p.vertices = verts;
         p.commands = cmds;
         DhdrPictureResult result;
+        uint64_t cpu0 = sceKernelGetProcessTimeWide();
         if (!dhdr_native_picture(n, &p, &result)) { gxm_log("start: picture failed"); break; }
         if (frame == 0)
             gxm_log("start: first picture: %llu draws, %llu two-pass, %llu copies, shown %u (%ux%u)",
                     (unsigned long long)result.draws, (unsigned long long)result.two_pass_draws,
                     (unsigned long long)result.copies, result.shown, result.display_width, result.display_height);
+        uint64_t cpu1 = sceKernelGetProcessTimeWide();
         gxm_present_picture(n);
+        uint64_t cpu2 = sceKernelGetProcessTimeWide();
+        picture_us += cpu1 - cpu0;   /* recording the frame for the GPU (includes waits for old frames) */
+        present_us += cpu2 - cpu1;   /* the present (waits for a free screen buffer at 60 Hz) */
         if (frame == 120) save_pictures(n);
         frame++;
         frames_in_second++;
@@ -381,7 +387,10 @@ int main(void) {
             fps = frames_in_second;
             frames_in_second = 0;
             tick0 = tick;
-            if (frame < 600 || frame % 1800 < 60) gxm_log("start: frame %u, %u fps", frame, fps);
+            if (frame < 600 || frame % 1800 < 60)
+                gxm_log("start: frame %u, %u fps; per frame: picture %.1f ms, present %.1f ms", frame, fps,
+                        fps ? picture_us / 1000.0 / fps : 0.0, fps ? present_us / 1000.0 / fps : 0.0);
+            picture_us = present_us = 0;
         }
     }
     gxm_memory_line(mem, sizeof mem);

@@ -215,7 +215,7 @@ static struct {
     SceGxmSyncObject *display_sync[DISPLAY_BUFFERS];
     unsigned display_back, display_front;
     uint16_t *indices;                      /* 0..65535 for every draw */
-    Program draw_v, draw_f, rect_v, blit_f, scanout_f, present_f;
+    Program draw_v, rect_v, blit_f, scanout_f, present_f;
     SceGxmVertexProgram *draw_vp, *rect_vp;
     SceGxmFragmentProgram *blit_fp, *scanout_fp, *present_fp;
     volatile uint32_t *notify;              /* the GPU's frame counter */
@@ -311,13 +311,11 @@ static const SceGxmProgramParameter *param(const Program *p, const char *name) {
 /* ---------------- the draw program's parameters ---------------- */
 
 static struct {
-    const SceGxmProgramParameter *draw;
     const SceGxmProgramParameter *blit_map, *blit_dim, *scan_display, *scan_dim;
 } prm;
 
 static int programs_create(void) {
     if (!compile(&dev.draw_v, "draw vertex", gxm_draw_vertex_cg, 0) ||
-        !compile(&dev.draw_f, "draw fragment", gxm_draw_fragment_cg, 1) ||
         !compile(&dev.rect_v, "rect vertex", gxm_rect_vertex_cg, 0) ||
         !compile(&dev.blit_f, "blit", gxm_blit_fragment_cg, 1) ||
         !compile(&dev.scanout_f, "scanout", gxm_scanout_fragment_cg, 1) ||
@@ -350,7 +348,6 @@ static int programs_create(void) {
         sceGxmShaderPatcherCreateFragmentProgram(dev.patcher, dev.present_f.id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                                                  SCE_GXM_MULTISAMPLE_NONE, NULL, rect, &dev.present_fp) < 0)
         return 0;
-    prm.draw = param(&dev.draw_f, "uDraw");
     prm.blit_map = param(&dev.blit_f, "uMap");
     prm.blit_dim = param(&dev.blit_f, "uSrcDim");
     prm.scan_display = param(&dev.scanout_f, "uDisplay");
@@ -708,17 +705,84 @@ static SceGxmBlendFunc gxm_op(uint32_t d3d) {
     }
 }
 
-/* Fragment programs by blend key (14 bits) and write mask (4 bits): 256 K slots would be too many,
-   so a small open-addressed table. */
-typedef struct FpSlot { uint32_t key; SceGxmFragmentProgram *fp; } FpSlot;
-static FpSlot fp_table[1024];
+/* A draw's specialisation (gxm_shaders.h, gxm_draw_fragment_cg): the parts of its state that pick
+   code. Bits: 0 TEX, 1 BIL, 2-3 TFX, 4 TA, 5-8 ATST (0 off, else function + 1), 9 AINV, 10 FOG,
+   11 P512, 12 ASC, 13 TEXA, 14 SCIS, 15-16 OUT. */
+static uint32_t draw_spec(const DhdrCommand *k, const Surface *t, uint32_t out_mode) {
+    const DhdrNativeConstants *c = &k->constants;
+    uint32_t f = c->flags, spec = 0;
+    if (f & 1) {
+        spec |= 1;
+        if (f & 32) spec |= 2;
+        spec |= (f >> 2 & 3) << 2;
+        if (f & 2) spec |= 16;
+        if (f & 256) spec |= 1u << 13;
+    }
+    if (f & 64) {
+        spec |= ((c->atst & 7) + 1) << 5;
+        if (f & 128) spec |= 1u << 9;
+    }
+    if (f & 16) spec |= 1u << 10;
+    if (f & 512) spec |= 1u << 11;
+    if (f & 16384) spec |= 1u << 12;
+    /* The region clip is exact on 32-pixel tile edges and the surface's own edges; elsewhere the
+       pixels test the scissor themselves. */
+    uint32_t T = t->scale ? t->scale : 1;
+    int32_t x0 = k->scissor[0] * (int32_t)T, y0 = k->scissor[1] * (int32_t)T;
+    int32_t x1 = k->scissor[2] * (int32_t)T, y1 = k->scissor[3] * (int32_t)T;
+    int edge_ok = (x0 <= 0 || !(x0 & 31)) && (y0 <= 0 || !(y0 & 31)) &&
+                  (x1 >= (int32_t)t->w || !(x1 & 31)) && (y1 >= (int32_t)t->h || !(y1 & 31));
+    if (!edge_ok) spec |= 1u << 14;
+    spec |= (out_mode & 3) << 15;
+    return spec;
+}
 
-static SceGxmFragmentProgram *draw_program(uint32_t blend_key, uint32_t mask) {
-    uint32_t key = 1u << 31 | (blend_key & 0x3FFF) | mask << 14;
-    unsigned h = (key * 2654435761u) >> 22;
-    for (unsigned i = 0; i < 1024; i++, h = (h + 1) & 1023) {
+/* The specialised draw programs, compiled at first use (and cached on the memory card). */
+typedef struct SpecSlot { uint32_t key; Program program; const SceGxmProgramParameter *draw; int failed; } SpecSlot;
+static SpecSlot spec_table[512];
+static unsigned spec_count;
+
+static const SpecSlot *spec_program(uint32_t spec) {
+    uint32_t key = spec | 1u << 31;
+    unsigned h = (key * 2654435761u) >> 23;
+    for (unsigned i = 0; i < 512; i++, h = (h + 1) & 511) {
+        SpecSlot *slot = &spec_table[h];
+        if (slot->key == key) return slot->failed ? NULL : slot;
+        if (slot->key) continue;
+        slot->key = key;
+        static char source[sizeof gxm_draw_fragment_cg + 512];
+        int n = snprintf(source, sizeof source,
+                         "#define TEX %u\n#define BIL %u\n#define TFX %u\n#define TA %u\n#define ATST %u\n#define AINV %u\n"
+                         "#define FOG %u\n#define P512 %u\n#define ASC %u\n#define TEXA %u\n#define SCIS %u\n#define OUT %u\n",
+                         spec & 1, spec >> 1 & 1, spec >> 2 & 3, spec >> 4 & 1, spec >> 5 & 15, spec >> 9 & 1,
+                         spec >> 10 & 1, spec >> 11 & 1, spec >> 12 & 1, spec >> 13 & 1, spec >> 14 & 1, spec >> 15 & 3);
+        memcpy(source + n, gxm_draw_fragment_cg, sizeof gxm_draw_fragment_cg);
+        char name[40];
+        snprintf(name, sizeof name, "draw %05X", (unsigned)spec);
+        if (!compile(&slot->program, name, source, 1)) { slot->failed = 1; return NULL; }
+        spec_count++;
+        /* Each program has its own parameter; a state that reads none of it has none. */
+        slot->draw = sceGxmProgramFindParameterByName(slot->program.gxp, "uDraw");
+        return slot;
+    }
+    log_once(&unsupported_seen, 64, "more than 512 draw states (the draw is dropped)");
+    return NULL;
+}
+
+/* Fragment programs by specialisation, blend key (14 bits) and write mask (4 bits). */
+typedef struct FpSlot { uint64_t key; SceGxmFragmentProgram *fp; } FpSlot;
+static FpSlot fp_table[4096];
+
+static SceGxmFragmentProgram *draw_program(uint32_t spec, uint32_t blend_key, uint32_t mask, const SceGxmProgramParameter **draw) {
+    const SpecSlot *slot = spec_program(spec);
+    if (!slot) return NULL;
+    *draw = slot->draw;
+    uint64_t key = 1ull << 63 | (uint64_t)spec << 18 | (blend_key & 0x3FFF) | mask << 14;
+    unsigned h = (unsigned)(((key ^ (key >> 29)) * 0x9E3779B97F4A7C15ull) >> 52);
+    for (unsigned i = 0; i < 4096; i++, h = (h + 1) & 4095) {
         if (fp_table[h].key == key) return fp_table[h].fp;
         if (fp_table[h].key) continue;
+        const Program *program = &slot->program;
         SceGxmBlendInfo b;
         memset(&b, 0, sizeof b);
         b.colorMask = (mask & 1 ? SCE_GXM_COLOR_MASK_R : 0) | (mask & 2 ? SCE_GXM_COLOR_MASK_G : 0) |
@@ -736,9 +800,9 @@ static SceGxmFragmentProgram *draw_program(uint32_t blend_key, uint32_t mask) {
         b.alphaSrc = SCE_GXM_BLEND_FACTOR_ONE;
         b.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
         SceGxmFragmentProgram *fp = NULL;
-        int r = sceGxmShaderPatcherCreateFragmentProgram(dev.patcher, dev.draw_f.id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+        int r = sceGxmShaderPatcherCreateFragmentProgram(dev.patcher, program->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                                                          SCE_GXM_MULTISAMPLE_NONE, &b, dev.draw_v.gxp, &fp);
-        if (r < 0) { gxm_log("gxm: fragment program %05X refused 0x%08X", (unsigned)(key & 0x3FFFF), r); return NULL; }
+        if (r < 0) { gxm_log("gxm: fragment program %05X/%04X refused 0x%08X", (unsigned)spec, (unsigned)(blend_key | mask << 14), r); return NULL; }
         fp_table[h].key = key;
         fp_table[h].fp = fp;
         return fp;
@@ -752,7 +816,8 @@ static const SceGxmDepthFunc depth_funcs[8] = {
 
 /* The draw program's uniforms from a command's constants. out_mode: 0 A / 255, 1 A / 128, 2 FIX. */
 static void draw_uniforms(const DhdrCommand *k, const Surface *t, const Surface *texsurf, const DhdrTexture *tex,
-                          uint32_t out_mode) {
+                          uint32_t out_mode, const SceGxmProgramParameter *draw_param) {
+    if (!draw_param) return;   /* a program that reads no state (untextured, no test, no fog) */
     const DhdrNativeConstants *c = &k->constants;
     uint32_t f = c->flags, T = t->scale ? t->scale : 1;
     void *fb = NULL;
@@ -778,7 +843,7 @@ static void draw_uniforms(const DhdrCommand *k, const Surface *t, const Surface 
     memcpy(block + 12, fog, 16); memcpy(block + 16, texs, 16); memcpy(block + 20, wrap, 16);
     memcpy(block + 24, region, 16); memcpy(block + 28, scale, 16); memcpy(block + 32, texdim, 16);
     memcpy(block + 36, scissor, 16);
-    GXM_CHECK(sceGxmSetUniformDataF(fb, prm.draw, 0, 40, block));
+    GXM_CHECK(sceGxmSetUniformDataF(fb, draw_param, 0, 40, block));
 }
 
 /* native_vertex on the CPU while the vertices are copied for the GPU: GS pixels (x, y) to the
@@ -807,9 +872,10 @@ static void draw_vertices(const DhdrVertex *v, uint32_t first, uint32_t count, f
 /* One pass of a draw: its program, depth state, region clip, uniforms and vertices. */
 static void draw_pass(DhdrNative *n, const DhdrPicture *p, const DhdrCommand *k, uint32_t blend_key, uint32_t mask,
                       int depth_on, uint32_t depth_fn, int depth_write, uint32_t out_mode) {
-    SceGxmFragmentProgram *fp = draw_program(blend_key, mask);
-    if (!fp) return;
     Surface *t = &n->surf[k->target];
+    const SceGxmProgramParameter *draw_param = NULL;
+    SceGxmFragmentProgram *fp = draw_program(draw_spec(k, t, out_mode), blend_key, mask, &draw_param);
+    if (!fp) return;
     const Surface *texsurf = NULL;
     const DhdrTexture *tex = NULL;
     const SceGxmTexture *bind = NULL;
@@ -834,7 +900,7 @@ static void draw_pass(DhdrNative *n, const DhdrPicture *p, const DhdrCommand *k,
     if (y1 > (int)t->h) y1 = t->h;
     if (x1 <= x0 || y1 <= y0) return;
     sceGxmSetRegionClip(dev.context, SCE_GXM_REGION_CLIP_OUTSIDE, x0, y0, x1 - 1, y1 - 1);
-    draw_uniforms(k, t, texsurf, tex, out_mode);
+    draw_uniforms(k, t, texsurf, tex, out_mode, draw_param);
     uint32_t TT = t->scale ? t->scale : 1;
     draw_vertices(p->vertices, k->first, k->count, (float)t->w / TT, (float)t->h / TT,
                   k->constants.fog[3], k->constants.mesh_fog[3]);
