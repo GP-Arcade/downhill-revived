@@ -24,3 +24,4 @@
 *.wat text eol=lf
 *.yml text eol=lf
 tools/hooks/* text eol=lf
+port/vita/*.bat text eol=crlf
