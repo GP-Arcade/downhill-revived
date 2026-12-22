@@ -14,6 +14,14 @@ void host_fp_mode(int mode) {
     __asm__ volatile("msr fpcr, %0\n\tisb" :: "r"(fpcr) : "memory");
     if (mode!=HOST_FP_EE) __asm__ volatile("msr fpsr, xzr" ::: "memory");
 }
+#elif defined(__arm__)
+/* ARMv7 VFP (the PS Vita): FPSCR.RMode=11 (RZ) and FZ for the EE, as on AArch64; IEEE otherwise.
+   NEON's own arithmetic always flushes and rounds to nearest, so the Vita build lets the compiler
+   use VFP (not NEON) for scalar floats (no -funsafe-math-optimizations). Untested on hardware. */
+void host_fp_mode(int mode) {
+    uint32_t fpscr=mode==HOST_FP_EE ? (3u<<22)|(1u<<24) : 0;
+    __asm__ volatile("vmsr fpscr, %0" :: "r"(fpscr) : "memory");
+}
 #else
 #error Implement host_fp_mode for this architecture
 #endif

@@ -8,6 +8,8 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#elif defined(__vita__)
+#include <psp2/kernel/sysmem.h>
 #else
 #define _GNU_SOURCE
 #include <sys/mman.h>
@@ -19,12 +21,18 @@
 #include "core_host.h"
 #include "fiber_switch.h"
 #include "memory_layout.h"
+#include "../include/guest.h"
 #if !WASM_RT_STACK_DEPTH_COUNT
 #error Build all wasm2c runtime units with WASM_RT_STACK_DEPTH_COUNT=1
 #endif
 
 enum { SLOTS=64, ROOT=65, STACK_BASE=0x06000000, STACK_BYTES=0x40000, GUARD=HOST64_PAGE };
+#ifdef __vita__
+/* The Vita: 2 MiB native stacks (64 of 8 MiB would not fit its memory; unmeasured, finding to come) */
+enum { NATIVE_STACK=2*1024*1024 };
+#else
 enum { NATIVE_STACK=8*1024*1024 };
+#endif
 typedef struct {
     void *native;          /* the saved native stack pointer (the adapter's frame) */
     char *stack;           /* the native stack's mapping, guard page first; NULL for the root */
@@ -48,6 +56,18 @@ static char *stack_map(size_t size) {
     return p;
 }
 static void stack_unmap(char *p,size_t size) { (void)size; VirtualFree(p,0,MEM_RELEASE); }
+#elif defined(__vita__)
+/* The Vita can't protect a page: the guard page is plain memory (an overflow is not caught). The
+   block's id sits in its first word, below the stack's lowest use. */
+static size_t os_page(void) { return 4096; }
+static char *stack_map(size_t size) {
+    SceUID uid=sceKernelAllocMemBlock("dhd fiber",SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,(size+0xfff)&~(size_t)0xfff,NULL);
+    void *p=NULL;
+    if (uid<0 || sceKernelGetMemBlockBase(uid,&p)<0) return NULL;
+    *(SceUID *)p=uid;
+    return p;
+}
+static void stack_unmap(char *p,size_t size) { (void)size; sceKernelFreeMemBlock(*(SceUID *)p); }
 #else
 static size_t os_page(void) { return (size_t)sysconf(_SC_PAGESIZE); }
 static char *stack_map(size_t size) {
@@ -78,7 +98,7 @@ HostFiber host_fiber_create(void (*fn)(void *),void *arg) {
     for (int i=1;i<=SLOTS;i++) if (!fibers[i].active) {
         uint32_t low=STACK_BASE+(i-1)*STACK_BYTES;
         if (!host64_memory_commit(low+GUARD,STACK_BYTES-GUARD)) return 0;
-        memset((void *)(guest_base+low+GUARD),0,STACK_BYTES-GUARD);
+        memset(GUEST(low+GUARD),0,STACK_BYTES-GUARD);
         char *stack=stack_map(page+NATIVE_STACK);
         if (!stack) return 0;
         Fiber *f=&fibers[i];

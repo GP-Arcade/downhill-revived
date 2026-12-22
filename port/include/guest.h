@@ -29,7 +29,7 @@ extern uintptr_t guest_base;
 /* Host pointer of a 32-bit guest address. The layout's one switch, HOST64_TWO_PARTS
    (memory_layout.h), decides it here as in guest memory and the access checks (finding 262); the
    module's own units (built for wasm, where the guest's memory is the module's) have no layout. */
-#if defined(__wasm__)
+#if defined(__wasm__) || defined(__vita__)
 #define GUEST_TWO_PARTS 0
 #else
 #include "../host64/memory_layout.h"
@@ -58,13 +58,19 @@ static inline uint32_t guest_address(uintptr_t p)
     return (uint32_t)(p - (p - (high + 0x70000000u) < host64_guest_end - 0x70000000u ? high : GUEST_BASE));
 }
 #define GADDR(ptr) guest_address((uintptr_t)(ptr))
+#elif defined(__vita__)
+/* The PS Vita (port/vita/vita_guest.h): a table of 1 MiB pages, as a 32-bit Vita app can't
+   reserve or alias the guest's address space. */
+#include "../vita/vita_guest.h"
+#define GUEST(addr) vita_guest_pointer((uint32_t)(addr))
+#define GADDR(ptr) vita_guest_address((const void *)(ptr))
 #else
 #define GUEST(addr) ((void *)(GUEST_BASE + (uintptr_t)(uint32_t)(addr)))
 #endif
 
 /* Guest address of a host pointer (or of a host address held in an integer). The result is
    32 bits: on a 64-bit host it is only meaningful for pointers that point into guest memory. */
-#if !GUEST_TWO_PARTS
+#if !GUEST_TWO_PARTS && !defined(__vita__)
 #define GADDR(ptr) ((uint32_t)((uintptr_t)(ptr) - GUEST_BASE))
 #endif
 
