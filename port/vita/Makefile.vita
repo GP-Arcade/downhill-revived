@@ -1,0 +1,33 @@
+# The Vita start screen and renderer test (port/vita). make -f Makefile.vita
+# Needs VitaSDK (VITASDK set, $VITASDK/bin on PATH) with vitaShaRK and the SceShaccCgExt header.
+TITLE_ID := DHDV00001
+TITLE := Downhill Vita (renderer test)
+CC := arm-vita-eabi-gcc
+CFLAGS := -O2 -g -Wall -Wextra -Wno-unused-parameter -mfpu=neon -mcpu=cortex-a9 -mthumb -I. -I../render/include
+LIBS := -lvitashark -lSceShaccCg_stub -lSceGxm_stub -lSceDisplay_stub -lSceCtrl_stub \
+        -lSceRtc_stub -lSceSysmodule_stub -lSceAppMgr_stub -lSceKernelDmacMgr_stub -lSceIofilemgr_stub \
+        -lSceLibKernel_stub -lSceKernelThreadMgr_stub -lSceSysmem_stub -lpthread -lm
+OBJS := build/gxm_render.o build/vita_main.o build/disc_check.o
+
+all: build/downhill-vita.vpk
+
+build/%.o: %.c gxm_shaders.h gxm_render.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c $< -o $@
+build/disc_check.o: ../host/disc_check.c ../host/disc_check.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c $< -o $@
+build/downhill-vita.elf: $(OBJS)
+	$(CC) -Wl,-q $(OBJS) $(LIBS) -o $@
+build/eboot.bin: build/downhill-vita.elf
+	cp $< build/stripped.elf && arm-vita-eabi-strip -g build/stripped.elf
+	vita-elf-create build/stripped.elf build/downhill-vita.velf
+	vita-make-fself -s build/downhill-vita.velf $@
+build/param.sfo:
+	@mkdir -p build
+	vita-mksfoex -s TITLE_ID=$(TITLE_ID) -d ATTRIBUTE2=12 "$(TITLE)" $@
+build/downhill-vita.vpk: build/eboot.bin build/param.sfo
+	vita-pack-vpk -s build/param.sfo -b build/eboot.bin $@
+clean:
+	rm -rf build
+.PHONY: all clean
