@@ -83,3 +83,6 @@ docs/private/
 
 # Rust build output (cargo)
 port/render/**/target/
+
+# The Vita core built from your disc (port/vita/build_core_from_disc.py): game-derived
+/dhd-vita-core/

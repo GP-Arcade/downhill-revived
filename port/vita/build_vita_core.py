@@ -182,9 +182,9 @@ def main():
                          wasm=a.module.resolve(), num_outputs=a.outputs)
     prepare_units(units, out, exact_f32=True)
     for unit in units:  # one unit has no -impl.h: the bounds-check skip goes in the unit itself
-        text = unit.read_text()
+        text = unit.read_text(encoding='latin-1')
         if MEMCHECK_SKIP_OLD in text:
-            unit.write_text(text.replace(MEMCHECK_SKIP_OLD, MEMCHECK_SKIP_NEW))
+            unit.write_text(text.replace(MEMCHECK_SKIP_OLD, MEMCHECK_SKIP_NEW), encoding='latin-1')
     patched_wasm_rt_h(a.wabt, out)
     digest = hashlib.sha256(a.module.read_bytes()).hexdigest()[:16]
     nimports, nexports = glue(out / 'core.h', out, digest)
