@@ -93,8 +93,12 @@ def main():
     p.add_argument('--sdl3', type=Path, default=Path(os.environ.get('SDL3_VITA', '/opt/sdl3-vita')))
     p.add_argument('--out', type=Path, default=ROOT / 'build/vita-app')
     p.add_argument('--jobs', type=int, default=os.cpu_count() or 2)
+    p.add_argument('--fixture', action='store_true',
+                   help='the integration fixture: port/host64/fake_module.c as the core, in the VPK (DHDF00001)')
     p.add_argument('--keep-going', action='store_true', help='compile every unit, then report the failures')
     a = p.parse_args()
+    if a.fixture and a.out == ROOT / 'build/vita-app':
+        a.out = ROOT / 'build/vita-fixture'
     out = a.out.resolve()
     gen = out / 'gen'
     shutil.rmtree(out, ignore_errors=True)
@@ -108,6 +112,7 @@ def main():
              '-ffunction-sections', '-fdata-sections', '-w', '-g',
              '-DWASM_RT_STACK_DEPTH_COUNT=1', '-DWASM_RT_MAX_CALL_STACK_DEPTH=512', '-DWASM_RT_THREAD_LOCAL=',
              '-DHOST64_TWO_PARTS=0', '-DDHD_VITA_GAME=1', '-DVITA_API_HASH=0x%08xu' % core.api_hash(),
+             *(['-DVITA_FIXTURE=1'] if a.fixture else []),
              '-include', str(VITA / 'vita_app_core.h'),
              '-I' + str(gen), '-I' + str(VITA), '-I' + str(VITA / 'compat'), '-I' + str(a.wabt / 'include'),
              '-I' + str(ROOT / 'port/host64'), '-I' + str(ROOT / 'port/runtime'), '-I' + str(ROOT / 'port/include'),
@@ -153,9 +158,22 @@ def main():
     run = lambda cmd: subprocess.run(list(map(str, cmd)), cwd=out, check=True)
     run(['vita-elf-create', elf, out / 'downhill.velf'])
     run(['vita-make-fself', '-c', out / 'downhill.velf', out / 'eboot.bin'])
-    run(['vita-mksfoex', '-s', 'TITLE_ID=DHDV00001', '-d', 'ATTRIBUTE2=12', 'Downhill Domination Vita', out / 'param.sfo'])
-    run(['vita-pack-vpk', '-s', out / 'param.sfo', '-b', out / 'eboot.bin', out / 'downhill-vita.vpk'])
-    print(f'built {out / "downhill-vita.vpk"} ({nimports} imports offered to the core)')
+    if a.fixture:
+        # the fixture's core: port/host64/fake_module.c (no game code or data), as host64's --fake
+        fake = out / 'fake.wasm'
+        run(['clang', '--target=wasm32', '-O2', '-nostdlib', '-ffp-contract=off', '-I' + str(ROOT / 'port/host'),
+             '-I' + str(ROOT / 'port/include'), '-I' + str(ROOT / 'port/gs'), '-DDHD_VITA_FIXTURE=1',
+             '-Wl,--no-entry', '-Wl,--allow-undefined', '-Wl,--export-table', '-Wl,--export-memory',
+             '-Wl,--export=__stack_pointer', '-Wl,--initial-memory=%d' % 0x71000000, '-Wl,--max-memory=%d' % 0x80000000,
+             '-Wl,--stack-first', '-Wl,--global-base=1880096768', ROOT / 'port/host64/fake_module.c', '-o', fake])
+        run([sys.executable, VITA / 'build_vita_core.py', fake, '--out', out / 'core', '--wabt', a.wabt, '--outputs', '1'])
+        title, name, vpk = 'DHDF00001', 'Downhill Vita fixture', out / 'dhd-fixture.vpk'
+        extra = ['-a', '%s=core.suprx' % (out / 'core/core.suprx')]
+    else:
+        title, name, vpk, extra = 'DHDV00001', 'Downhill Domination Vita', out / 'downhill-vita.vpk', []
+    run(['vita-mksfoex', '-s', 'TITLE_ID=' + title, '-d', 'ATTRIBUTE2=12', name, out / 'param.sfo'])
+    run(['vita-pack-vpk', '-s', out / 'param.sfo', '-b', out / 'eboot.bin', *extra, vpk])
+    print(f'built {vpk} ({nimports} imports offered to the core)')
 
 
 if __name__ == '__main__':

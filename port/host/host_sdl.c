@@ -210,6 +210,16 @@ static FILE *file_of(HostFile h) { return h > 0 && h <= FILE_SLOTS ? file_slot[h
    backslashes: each path below has them turned into slashes, which every host takes. */
 static const char *slashed(const char *path, char *buf, size_t size)
 {
+#ifdef __vita__
+    /* The Vita has no working folder: a path without a device ("saves/card1", "fixture.txt") is
+       in the game's folder, ux0:data/downhill. */
+    if (path && !strchr(path, ':')) {
+        snprintf(buf, size, "ux0:data/downhill/%s", path + (path[0] == '/' || path[0] == '\\'));
+        for (char *c = buf; *c; c++)
+            if (*c == '\\') *c = '/';
+        return buf;
+    }
+#endif
     if (!path || !strchr(path, '\\')) return path;
     snprintf(buf, size, "%s", path);
     for (char *c = buf; *c; c++)

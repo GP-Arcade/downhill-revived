@@ -4,20 +4,29 @@
    line that says so; with it, the core is loaded, bound and run as launcher.c runs the 64-bit
    builds' module: instantiated on the game thread, its memory and stack pointer given to the
    bridge and the fibers, then its main. Written for the Vita port. */
+#include <psp2/io/dirent.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "exports_gen.h"   /* the import glue's view of the module (generated from host_api.h) */
 #include "bridge.h"
 #include "core_host.h"
 #include "memory_layout.h"
 #include "vita_core.h"
 #include "../host/host_end.h"
+#include "dhd_settings.h"
 
+#ifdef VITA_FIXTURE
+/* The integration fixture (build_vita_app.py --fixture): port/host64/fake_module.c, no game code,
+   as the core in the VPK; its result goes to ux0:data/downhill/fixture.log. */
+#define CORE_PATH "app0:core.suprx"
+#else
 #define CORE_PATH "ux0:data/downhill/core.suprx"
+#endif
 
 int _newlib_heap_size_user = 160 * 1024 * 1024;   /* the host's heap: the guest's memory is blocks of its own */
 unsigned int sceUserMainThreadStackSize = 1024 * 1024;
@@ -34,7 +43,7 @@ wasm_rt_func_type_t wasm2c_core_get_func_type(uint32_t params, uint32_t results,
     wasm_rt_type_t t[4] = {0};
     va_list va;
     va_start(va, results);
-    for (uint32_t i = 0; i < params + results && i < 4; i++) t[i] = va_arg(va, wasm_rt_type_t);
+    for (uint32_t i = 0; i < params + results && i < 4; i++) t[i] = (wasm_rt_type_t)va_arg(va, int);   /* an enum arrives promoted to int */
     va_end(va);
     switch (params + results) {
     case 0: return core_func_type(params, results);
@@ -43,6 +52,28 @@ wasm_rt_func_type_t wasm2c_core_get_func_type(uint32_t params, uint32_t results,
     case 3: return core_func_type(params, results, t[0], t[1], t[2]);
     default: return core_func_type(params, results, t[0], t[1], t[2], t[3]);
     }
+}
+
+/* The disc image: dhd.ini's iso, or else the first .iso in ux0:data/downhill. The game reads its
+   data from it (DHD_ISO, port/hle/cdvd.c). */
+static void find_disc(void) {
+    static char path[320];
+    if (getenv("DHD_ISO")) return;
+    if (dhd_settings_read("ux0:data/downhill/dhd.ini", "iso", path, sizeof path) && path[0]) {
+        setenv("DHD_ISO", path, 1);
+        return;
+    }
+    SceUID dir = sceIoDopen("ux0:data/downhill");
+    if (dir < 0) return;
+    SceIoDirent e;
+    while (sceIoDread(dir, &e) > 0) {
+        size_t len = strlen(e.d_name);
+        if (len < 5 || strcasecmp(e.d_name + len - 4, ".iso")) continue;
+        snprintf(path, sizeof path, "ux0:data/downhill/%s", e.d_name);
+        setenv("DHD_ISO", path, 1);
+        break;
+    }
+    sceIoDclose(dir);
 }
 
 static int core_missing(void) {
@@ -97,6 +128,21 @@ int sdl_host_main(int (*game)(void *), void *arg);  /* port/host/sdl_host.c */
 
 int main(void) {
     sceIoMkdir("ux0:data/downhill", 0777);
+#ifdef VITA_FIXTURE
+    FILE *proof = fopen("ux0:data/downhill/fixture.txt", "wb");
+    if (proof) { fputs("host64-proof", proof); fclose(proof); }
+    setenv("DHD_HEADLESS", "1", 1);
+    char why[320] = "";
+    int result = vita_core_load(CORE_PATH, vita_imports, vita_nimports, VITA_API_HASH, why, sizeof why) ? game(NULL) : -1;
+    FILE *log = fopen("ux0:data/downhill/fixture.log", "w");
+    if (log) {
+        if (result == -1) fprintf(log, "fixture: the core did not load: %s\n", why);
+        else fprintf(log, "fixture: %s (fake_module.c returned %d)\n", result ? "FAIL" : "PASS", result);
+        fclose(log);
+    }
+    sceKernelExitProcess(0);
+    return 0;
+#endif
     if (core_missing()) return vita_start_screen("GAME CORE NOT FOUND: SEE DHD-VITA README");
     char error[320];
     if (!vita_core_load(CORE_PATH, vita_imports, vita_nimports, VITA_API_HASH, error, sizeof error)) {
@@ -108,6 +154,7 @@ int main(void) {
         sceKernelExitProcess(0);
         return 0;
     }
+    find_disc();
     int code = sdl_host_main(game, NULL);
     host_end(code);
     return code;

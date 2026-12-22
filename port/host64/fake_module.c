@@ -59,12 +59,17 @@ EXPORT("main") int fake_main(void) {
     if (*(volatile unsigned *)0x00401000!=0x1234beef ||
         *(volatile unsigned *)0x20401000!=0x1234beef ||
         *(volatile unsigned *)0x30401000!=0x1234beef) return 13;
+#ifndef DHD_VITA_FIXTURE
+    /* Accesses across a window's edge. The Vita maps guest memory in 1 MiB pages of separate
+       blocks, so these two are not contiguous there (port/vita/guest_memory_vita.c); the game makes
+       neither (the shadow stack ends below 0x400000, nothing follows the RAM view's end). */
     *(volatile unsigned *)0x003ffffc=0x11223344;
     *(volatile unsigned *)0x08400000=0xaabbccdd;
     if (*(volatile uint64_t *)0x003ffffc!=UINT64_C(0xaabbccdd11223344)) return 14;
     *(volatile unsigned *)0x09fffffc=0x55667788;
     *(volatile unsigned *)0x02000000=0x99aabbcc;
     if (*(volatile uint64_t *)0x01fffffc!=UINT64_C(0x99aabbcc55667788)) return 15;
+#endif
     root=host_fiber_main(); HostFiber child=host_callback_fiber(HOST_CALLBACK(thread),0x12345678);
     if (!child) return 6;
     host_fiber_switch(child); if (stage!=1) return 7;
@@ -105,8 +110,13 @@ EXPORT("main") int fake_main(void) {
         host_sleep_ms(1);
     }
     if (host_service_disc_check_poll((uint32_t)(uintptr_t)digest,(uint32_t)(uintptr_t)note,sizeof note)!=-1) return 25;
+#ifdef DHD_VITA_FIXTURE
+    static const char why[]="online play isn't on the Vita";   /* the Vita's check (port/vita/vita_rust.c) */
+    if (checked!=-1) return 26;
+#else
     static const char why[]="it isn't a disc image (no ISO 9660 volume in it)";
     if (checked!=-2) return 26;
+#endif
     for (unsigned i=0;i<sizeof why;i++) if (note[i]!=why[i]) return 26;
     if (host_service_net_list_lobbies_poll((uint32_t)(uintptr_t)digest,2)!=-1) return 27;
     if (!host_service_net_list_lobbies_start(8)) return 28;
