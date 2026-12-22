@@ -99,7 +99,7 @@ static void disc_status(char *out, size_t size) {
 
 /* ---------------- the CPU fallback: text straight into a screen buffer ---------------- */
 
-static void cpu_screen(const char *lines[], int count) {
+void vita_text_screen(const char *lines[], int count) {
     SceUID uid = sceKernelAllocMemBlock("fallback", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, (1024 * 544 * 4 + 0x3FFFF) & ~0x3FFFF, NULL);
     if (uid < 0) return;
     uint32_t *fb = NULL;
@@ -230,9 +230,13 @@ static void save_pictures(DhdrNative *n) {
     gxm_log("start: frame 120 saved as test-picture.ppm (%ux%u) and test-screen.ppm", w, h);
 }
 
-int main(void) {
+/* The start screen (renderer test, disc check): the whole app until the game's core is built
+   (stage 1), and what the game's app shows while ux0:data/downhill/core.suprx is missing
+   (launcher_vita.c passes the line that says so as note). */
+int vita_start_screen(const char *note) {
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
     gxm_log("Downhill Domination Vita port: start screen (renderer test)");
+    if (note) gxm_log("start: %s", note);
     char disc[128];
     disc_status(disc, sizeof disc);
 
@@ -248,7 +252,7 @@ int main(void) {
                                 "LIBSHACCCG.SUPRX WAS NOT FOUND IN", "UR0:DATA OR UR0:DATA/EXTERNAL.",
                                 "DETAILS: UX0:DATA/DOWNHILL/GXM.LOG", "", disc, "", "PRESS START TO QUIT" };
         gxm_log("start: renderer not started; text screen shown");
-        cpu_screen(lines, (int)(sizeof lines / sizeof lines[0]));
+        vita_text_screen(lines, (int)(sizeof lines / sizeof lines[0]));
         sceKernelExitProcess(0);
         return 0;
     }
@@ -352,6 +356,7 @@ int main(void) {
         text(20, 20, 2, "DOWNHILL VITA PORT: RENDERER TEST", tex_font, rgba(128, 128, 128, 128));
         snprintf(line, sizeof line, "SCEGXM OK   FRAME %u   FPS %u", frame, fps);
         text(20, 44, 2, line, tex_font, rgba(128, 128, 90, 128));
+        if (note) text(20, 356, 2, note, tex_font, rgba(128, 100, 70, 128));
         text(20, 380, 2, disc, tex_font, rgba(100, 128, 128, 128));
         text(20, 404, 2, "PRESS START TO QUIT", tex_font, rgba(128, 128, 128, 128));
 
@@ -400,3 +405,7 @@ int main(void) {
     sceKernelExitProcess(0);
     return 0;
 }
+
+#ifndef DHD_VITA_GAME
+int main(void) { return vita_start_screen(NULL); }
+#endif

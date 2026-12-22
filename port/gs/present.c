@@ -42,7 +42,21 @@ static void window_measure(void);
 static void graphics_failed(void);
 
 /* ---- the platform part: SDL's window as the renderer's window ---- */
-#if defined(_WIN32)
+#if defined(__vita__)
+/* The Vita: no window. The renderer owns the display (port/vita/gxm_render.c), the same shape as
+   iOS's fixed surface, so the Vita takes iOS's path here (DHD_FIXED_SURFACE) and
+   port/vita/vita_screen.c answers its ios_* calls with the Vita's one screen. */
+#define WINDOW_FLAGS 0
+#define FIXED_SCREEN 1
+#define DHD_FIXED_SURFACE 1
+extern void *ios_metal_get_layer(void);
+extern void ios_metal_get_drawable_size(int *out_w, int *out_h);
+extern int ios_metal_consume_resized(void);
+extern int ios_metal_consume_layer_changed(void);
+extern double ios_metal_display_hz(void);
+extern bool ios_game_is_active(void);
+extern void ios_text_input(int on);
+#elif defined(_WIN32)
 #define WINDOW_FLAGS 0
 #define FIXED_SCREEN 0
 /* Laptops with two graphics chips run a program they don't know on the integrated one; these
@@ -58,6 +72,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #define WINDOW_FLAGS SDL_WINDOW_METAL  /* the renderer draws into an SDL Metal view's layer */
 #if TARGET_OS_IPHONE
 #define FIXED_SCREEN 1  /* iOS: SwiftUI owns the window and provides its CAMetalLayer */
+#define DHD_FIXED_SURFACE 1
 extern void *ios_metal_get_layer(void);
 extern void ios_metal_get_drawable_size(int *out_w, int *out_h);
 extern int ios_metal_consume_resized(void);
@@ -81,7 +96,11 @@ static void window_target(void *unused)
     (void)unused;
     memset(&target, 0, sizeof target);
     target.size = gs_window_pixels;
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(__vita__)
+    target.kind = GS_WINDOW_VITA;
+    target.a = (uintptr_t)ios_metal_get_layer();
+    window_measure();
+#elif defined(DHD_FIXED_SURFACE)
     target.kind = GS_WINDOW_METAL_LAYER;
     target.a = (uintptr_t)ios_metal_get_layer();
     window_measure();
@@ -214,7 +233,7 @@ static void monitor_size(WindowSpec *s)
 static void window_measure(void)
 {
     int w = 0, h = 0;
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(DHD_FIXED_SURFACE)
     ios_metal_get_drawable_size(&w, &h);
     SDL_SetAtomicInt(&drawable, (w > 0 ? w : 0) << 16 | (h > 0 ? h : 0));
     perf_window(ios_game_is_active(), ios_metal_display_hz());
@@ -251,14 +270,14 @@ static bool SDLCALL window_watch(void *unused, SDL_Event *e)
 static void make_window(void *arg)
 {
     WindowSpec *s = arg;
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(DHD_FIXED_SURFACE)
     (void)s;
     sdl_window = (SDL_Window *)1;
     window_measure();
     window_target(NULL);
     unsigned pw = 0, ph = 0;
     gs_window_pixels(&pw, &ph);
-    hle_log("gs: iOS Metal surface %ux%u\n", pw, ph);
+    hle_log("gs: fixed surface %ux%u\n", pw, ph);
 #else
     /* The app id, the launcher's (tauri.conf.json's identifier): Wayland's app_id and X11's
        WM_CLASS, by which desktops group the window and find its icon (from n0buholic, PR #13).
@@ -311,7 +330,7 @@ static void display_of(SDL_Window *w, SDL_Rect *full, SDL_Rect *usable)
 static void show_window(void *unused)
 {
     (void)unused;
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(DHD_FIXED_SURFACE)
     hle_log("gs: iOS Metal surface active\n");
 #else
     int minimised = start_minimised();
@@ -356,7 +375,7 @@ static bool SDLCALL lifecycle_watch(void *unused, SDL_Event *e)
     return true;
 }
 
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(DHD_FIXED_SURFACE)
 /* iOS: SDL's app events don't come (the app owns UIApplication, port/ios); the app's delegate says
    when the game is not active (ios_main.m's ios_game_is_active). */
 static int app_away(void) { return app_background || surface_dropped || !ios_game_is_active(); }
@@ -667,7 +686,7 @@ void gs_window_event(unsigned type)
 {
     if (type == SDL_EVENT_WINDOW_RESIZED) resize_pending = 1;
     else if (type == SDL_EVENT_WINDOW_CLOSE_REQUESTED || type == SDL_EVENT_QUIT) {
-#if !(defined(__APPLE__) && TARGET_OS_IPHONE)
+#if !(defined(DHD_FIXED_SURFACE))
         if (sdl_window) SDL_HideWindow(sdl_window);
 #endif
         window_closed = 1;
@@ -679,7 +698,7 @@ void gs_window_event(unsigned type)
    stop first, then the process leaves; finding 210). */
 void gs_window_close(void)
 {
-#if !(defined(__APPLE__) && TARGET_OS_IPHONE)
+#if !(defined(DHD_FIXED_SURFACE))
     if (sdl_window) {
         SDL_Event e;
         SDL_zero(e);
@@ -720,7 +739,7 @@ static void graphics_lost(void)
    or with a message once the GPU device was lost. */
 void gs_pump_messages(void)
 {
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(DHD_FIXED_SURFACE)
     /* The app owns UIApplication's lifecycle: stop before queuing another frame (also from an
        online wait's pump); dropping the surface drains the renderer's work before iOS suspends it. */
     if (!ios_game_is_active()) app_away_wait();
@@ -772,7 +791,7 @@ static void mouse_place(void)
     int left = mouse.left, top = mouse.top, right = mouse.right, bottom = mouse.bottom;
     float px = mouse.px, py = mouse.py;
     int ww = 0, wh = 0;
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(DHD_FIXED_SURFACE)
     unsigned uw = 0, uh = 0;
     gs_window_pixels(&uw, &uh);
     ww = (int)uw; wh = (int)uh;
@@ -799,7 +818,7 @@ void gs_mouse_event(const void *event)
     static int test_input = -1;
     const SDL_Event *e = event;
     if (test_input < 0) test_input = getenv("DHD_TEST_INPUT") != NULL;
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(DHD_FIXED_SURFACE)
     float density = 1.0f;
 #else
     float density = sdl_window ? SDL_GetWindowPixelDensity(sdl_window) : 1.0f;
@@ -870,7 +889,7 @@ void gs_window_tick(void)
 {
     static int shown = -1;
     if (!sdl_window) return;
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(DHD_FIXED_SURFACE)
     window_measure();
     if (ios_metal_consume_resized()) resize_pending = 1;
     if (ios_metal_consume_layer_changed()) {

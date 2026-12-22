@@ -47,7 +47,7 @@ enum { VK_ESCAPE_ = 0x1B };
 enum { NO_AXIS, LEFT_X, LEFT_Y, RIGHT_X, RIGHT_Y, AXES };
 
 #define RAMP_SECONDS 0.1
-#if defined(_WIN64) || defined(__x86_64__) || defined(__aarch64__)
+#if defined(_WIN64) || defined(__x86_64__) || defined(__aarch64__) || defined(__vita__)
 /* Native devices consume the module's published rate, never call game logic. */
 #define FIELD_SECONDS (host_pacing_period() < 1.0/60 ? host_pacing_period() : 1.0/60)
 #else

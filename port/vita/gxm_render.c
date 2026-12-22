@@ -67,7 +67,9 @@ void gxm_log(const char *format, ...) {
     if (log_fd >= 0) sceIoWrite(log_fd, line, n);
     pthread_mutex_unlock(&log_lock);
 }
+#ifndef DHD_VITA_GAME   /* the game's app has port/gs/gpu_rust.c's, into dhd.log */
 void dhd_host_log(const char *line, size_t bytes) { gxm_log("%.*s", (int)bytes, line); }
+#endif
 
 /* A GXM call's failure, logged for the first 8 failures of each call site. */
 #define GXM_CHECK(call) do { int r_ = (call); if (r_ < 0) gxm_check_failed(#call, __LINE__, r_); } while (0)

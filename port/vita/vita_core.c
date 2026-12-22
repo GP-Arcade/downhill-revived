@@ -28,6 +28,9 @@ static void trap(wasm_rt_trap_t code) {
     abort();
 }
 
+/* The app's own wasm-rt calls (the bridge, the fibers) trap through the same report. */
+void wasm_rt_trap(wasm_rt_trap_t code) { trap(code); }
+
 int vita_core_load(const char *path, const VitaSymbol *imports, unsigned nimports, uint32_t api_hash,
                    char *error, size_t size) {
     services = (VitaHostServices){

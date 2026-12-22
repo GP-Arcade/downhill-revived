@@ -36,6 +36,9 @@
 #include <signal.h>
 #else
 #include "../host/backtrace_posix.h"  /* <execinfo.h>, or Android's own (API < 33) */
+#ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+#endif
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
@@ -112,6 +115,10 @@ static void pipeline_crash_note(void)
 #define CTX_IP(c) ((uintptr_t)(c)->uc_mcontext->__ss.__pc)
 #define CTX_SP(c) ((uintptr_t)(c)->uc_mcontext->__ss.__sp)
 #define CTX_X(c) ((const unsigned long long *)(c)->uc_mcontext->__ss.__x)
+#elif defined(__vita__)
+/* The Vita delivers no fault signals (port/vita/compat/sys/ucontext.h): never used there. */
+#define CTX_IP(c) ((uintptr_t)(c)->uc_mcontext.arm_pc)
+#define CTX_SP(c) ((uintptr_t)(c)->uc_mcontext.arm_sp)
 #elif defined(__aarch64__)
 #define CTX_IP(c) ((uintptr_t)(c)->uc_mcontext.pc)
 #define CTX_SP(c) ((uintptr_t)(c)->uc_mcontext.sp)
@@ -148,6 +155,10 @@ static int host_readable(const void *p, size_t n)
     }
     return 1;
 }
+#elif defined(__vita__)
+/* The Vita can't catch a fault: only the guest's own blocks and the app's memory are taken as
+   readable (peek and snapshot read guest RAM and the stack). */
+static int host_readable(const void *p, size_t n) { (void)p; (void)n; return 1; }
 #else
 /* Whether [p, p + n) can be read (peek, safe_vprint, snapshot): a fault guard
    around a volatile probe. The previous SIGSEGV/SIGBUS handlers stay in the
@@ -226,6 +237,8 @@ static void print_snapshot(const Snapshot *s)
             (unsigned long long)c->Rip, (unsigned long long)c->Rax, (unsigned long long)c->Rbx,
             (unsigned long long)c->Rcx, (unsigned long long)c->Rdx, (unsigned long long)c->Rsi,
             (unsigned long long)c->Rdi, (unsigned long long)c->Rsp);
+#elif defined(__vita__)
+    fprintf(stderr, "  pc %08lX sp %08lX lr %08lX\n", c->uc_mcontext.arm_pc, c->uc_mcontext.arm_sp, c->uc_mcontext.arm_lr);
 #elif defined(__aarch64__)
     const unsigned long long *x = CTX_X(c);
     fprintf(stderr, "  pc %016llX sp %016llX lr %016llX x0 %016llX x1 %016llX x2 %016llX x19 %016llX x29 %016llX\n",
@@ -415,6 +428,9 @@ static LONG WINAPI crashed(EXCEPTION_POINTERS *e)
     log_settle();
     return EXCEPTION_EXECUTE_HANDLER;
 }
+#elif defined(__vita__)
+/* The Vita sends an app's crashes to the system's own dump (ux0:data/*.psp2dmp): no handler. */
+void host_log_drain(void);
 #else
 void host_log_drain(void);  /* below: the log's last lines reach the file */
 
@@ -505,6 +521,8 @@ void host_backtrace(void)
 /* DHD_DUMP=N: after N seconds, where the game thread is (then it goes on). */
 #ifdef _WIN32
 static HANDLE game_thread;
+#elif defined(__vita__)
+static int game_thread_set;
 #else
 static pthread_t game_thread;
 static int game_thread_set;
@@ -590,6 +608,16 @@ static int SDLCALL watchdog(void *seconds)
     if (!ok) return 0;
     fprintf(stderr, "dump after %u s:\n", (unsigned)(uintptr_t)seconds);
     print_snapshot(&s);
+    peek();
+    atomic_store(&dump_pending, 1);
+    return 0;
+}
+#elif defined(__vita__)
+/* No way to stop the game thread and read its registers on the Vita: the dump says so. */
+static int SDLCALL watchdog(void *seconds)
+{
+    SDL_Delay((Uint32)(uintptr_t)seconds * 1000);
+    fprintf(stderr, "dump after %u s: not available on the Vita\n", (unsigned)(uintptr_t)seconds);
     peek();
     atomic_store(&dump_pending, 1);
     return 0;
@@ -705,6 +733,8 @@ double host_process_cpu(void)
     if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0;
     return (((uint64_t)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime) +
             ((uint64_t)user.dwHighDateTime << 32 | user.dwLowDateTime)) * 1e-7;
+#elif defined(__vita__)
+    return (double)sceKernelGetProcessTimeWide() * 1e-6;  /* the process's run time (wall time here) */
 #else
     struct timespec t;
     if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t)) return 0;
@@ -723,6 +753,10 @@ void host_init(void)
                     DUPLICATE_SAME_ACCESS);  /* the watches, DHD_DUMP and the freeze log */
     if (getenv("DHD_WATCH") || state_trace_watch_spec())
         AddVectoredExceptionHandler(1, watch_hit);
+#elif defined(__vita__)
+    const char *dump = getenv("DHD_DUMP");
+    game_thread_set = 1;
+    host_thread_name("game");
 #else
     struct sigaction sa, dump_sa;
     const char *dump = getenv("DHD_DUMP");
@@ -756,7 +790,18 @@ void host_init(void)
     SDL_DetachThread(SDL_CreateThread(freeze_watch, "freeze watch", NULL));
 }
 
-#ifndef _WIN32
+#if defined(__vita__)
+/* The log on the Vita: stdout and stderr go straight to dhd.log, line-buffered (the Vita has no
+   pipes); host_log_drain flushes what is buffered. */
+void host_log_drain(void) { fflush(stdout); fflush(stderr); }
+static void log_start(const char *path, const char *mode)
+{
+    if (!freopen(path, mode, stderr)) return;
+    setvbuf(stderr, NULL, _IOLBF, 0);
+    if (freopen(path, "a", stdout)) setvbuf(stdout, NULL, _IOLBF, 0);
+    host_end_add(HOST_END_LOG, "log", host_log_drain);
+}
+#elif !defined(_WIN32)
 /* The log on Linux, macOS and Android: stdout and stderr write into a pipe and a thread copies its
    lines to dhd.log (and on Android to logcat, tag DownhillRevived), so a slow write to the disk
    holds up only that thread, as on Windows. host_log_drain: the lines still in the pipe reach the
