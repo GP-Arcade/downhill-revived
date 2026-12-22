@@ -272,7 +272,8 @@ static int compile(Program *p, const char *name, const char *source, int fragmen
             else gxm_log("gxm: libshacccg not found in ur0:data or ur0:data/external (needed for the first start)");
         }
         if (!shark_ready) return 0;
-        uint32_t size = 0;
+        /* vitaShaRK takes the source's length in *size and gives back the program's there */
+        uint32_t size = (uint32_t)strlen(source);
         /* SHARK_OPT_DEFAULT, no fast maths, full precision, no fast int */
         SceGxmProgram *out = shark_compile_shader_extended(source, &size, fragment ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER,
                                                            SHARK_OPT_DEFAULT, SHARK_DISABLE, SHARK_DISABLE, SHARK_DISABLE);
