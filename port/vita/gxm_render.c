@@ -260,9 +260,16 @@ static int compile(Program *p, const char *name, const char *source, int fragmen
     const SceGxmProgram *gxp = cache_load(hash);
     if (!gxp) {
         if (shark_ready < 0) {
-            shark_ready = shark_init(NULL) >= 0;
+            /* The two places the shader compiler is installed (vitaGL looks in both, in this order). */
+            static const char *paths[] = { "ur0:data/libshacccg.suprx", "ur0:data/external/libshacccg.suprx" };
+            shark_ready = 0;
+            for (unsigned i = 0; i < 2 && !shark_ready; i++) {
+                int r = shark_init(paths[i]);
+                shark_ready = r >= 0;
+                gxm_log("gxm: libshacccg at %s: %s (0x%08X)", paths[i], shark_ready ? "loaded" : "not loaded", (unsigned)r);
+            }
             if (shark_ready) shark_install_log_cb(shark_log);
-            gxm_log("gxm: libshacccg %s", shark_ready ? "loaded" : "not found (ur0:data/libshacccg.suprx is needed for the first start)");
+            else gxm_log("gxm: libshacccg not found in ur0:data or ur0:data/external (needed for the first start)");
         }
         if (!shark_ready) return 0;
         uint32_t size = 0;

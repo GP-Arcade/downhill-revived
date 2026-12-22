@@ -202,10 +202,10 @@ int main(void) {
     if (!n) {
         const char *lines[] = { "DOWNHILL VITA PORT: START SCREEN", "",
                                 "THE GPU RENDERER DID NOT START.",
-                                "IS UR0:DATA/LIBSHACCCG.SUPRX INSTALLED?",
+                                "LIBSHACCCG.SUPRX WAS NOT FOUND IN", "UR0:DATA OR UR0:DATA/EXTERNAL.",
                                 "DETAILS: UX0:DATA/DOWNHILL/GXM.LOG", "", disc, "", "PRESS START TO QUIT" };
         gxm_log("start: renderer not started; text screen shown");
-        cpu_screen(lines, 9);
+        cpu_screen(lines, (int)(sizeof lines / sizeof lines[0]));
         sceKernelExitProcess(0);
         return 0;
     }
