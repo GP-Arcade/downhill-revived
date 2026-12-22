@@ -37,7 +37,7 @@
 #define BRIDGE_HI 0x07800000u
 
 uintptr_t guest_base;   /* core_host.h's: unused here (no single base), 0 */
-uint32_t vita_page_delta[VITA_PAGES];
+uint32_t *vita_page_delta;   /* the core module's table (vita_core.c binds it) */
 static wasm_rt_memory_t *owner;
 
 typedef struct { uint32_t guest, size; uint8_t *host; SceUID uid; } Block;
@@ -85,39 +85,6 @@ uint32_t vita_guest_address(const void *p) {
             return blocks[i].guest + (uint32_t)(h - (uintptr_t)blocks[i].host);
     return 0;
 }
-int vita_span_contiguous(uint32_t address, uint32_t size) {
-    if (size <= 1) return 1;
-    uint32_t first = address >> VITA_PAGE_SHIFT, last = (address + size - 1) >> VITA_PAGE_SHIFT;
-    if (last < first) return 0;  /* wraps past 4 GiB */
-    uint32_t delta = vita_page_delta[first];
-    for (uint32_t p = first + 1; p <= last; p++) {
-        /* consecutive pages are contiguous when their host pages are: a view and canonical RAM
-           share deltas only within the same view, so compare host addresses */
-        uint32_t prev = ((p - 1) << VITA_PAGE_SHIFT) + vita_page_delta[p - 1];
-        uint32_t cur = (p << VITA_PAGE_SHIFT) + vita_page_delta[p];
-        if (cur != prev + PAGE) return 0;
-    }
-    (void)delta;
-    return 1;
-}
-void vita_memory_copy_slow(uint32_t d, uint32_t s, uint32_t n) {
-    uint8_t *tmp = malloc(n ? n : 1);
-    if (!tmp) wasm_rt_trap(WASM_RT_TRAP_EXHAUSTION);
-    for (uint32_t i = 0; i < n;) {
-        uint32_t at = s + i, chunk = PAGE - (at & (PAGE - 1));
-        if (chunk > n - i) chunk = n - i;
-        memcpy(tmp + i, vita_guest_pointer(at), chunk);
-        i += chunk;
-    }
-    for (uint32_t i = 0; i < n;) {
-        uint32_t at = d + i, chunk = PAGE - (at & (PAGE - 1));
-        if (chunk > n - i) chunk = n - i;
-        memcpy(vita_guest_pointer(at), tmp + i, chunk);
-        i += chunk;
-    }
-    free(tmp);
-}
-
 /* Commits [lo, hi): pages nothing backs yet get blocks, one per run of consecutive unbacked pages. */
 static int commit_pages(uint32_t lo, uint32_t hi, const char *name) {
     uint32_t first = lo >> VITA_PAGE_SHIFT, last = (hi - 1) >> VITA_PAGE_SHIFT;
@@ -172,6 +139,7 @@ void host64_memory_wild(uint64_t address) {
 }
 
 void wasm_rt_allocate_memory(wasm_rt_memory_t *m, uint64_t initial, uint64_t max, bool is64, uint32_t page_size) {
+    if (!vita_page_delta) fail("no core module bound (vita_core.c)");
     if (owner || is64 || page_size != 65536 || initial < HOST64_MIN_MEMORY_SIZE / 65536 ||
         initial > max || max > 65536u || initial * 65536 <= HOST64_MODULE_BASE)
         fail("unsupported module memory layout");

@@ -19,7 +19,13 @@
 
 #define VITA_PAGE_SHIFT 20
 #define VITA_PAGES 4096u  /* every 32-bit address has an entry, so no access needs a range test */
+#ifdef DHD_VITA_CORE_MODULE
+/* In the core module (core.suprx): the table itself, next to the code that reads it on every access. */
 extern uint32_t vita_page_delta[VITA_PAGES];
+#else
+/* In the app: the core module's table, bound at load (vita_core.c, vita_core_abi.h). */
+extern uint32_t *vita_page_delta;
+#endif
 
 static inline __attribute__((always_inline)) void *vita_guest_pointer(uint32_t addr)
 {
