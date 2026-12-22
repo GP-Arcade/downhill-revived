@@ -219,6 +219,7 @@ static struct {
     SceGxmVertexProgram *draw_vp, *rect_vp;
     SceGxmFragmentProgram *blit_fp, *scanout_fp, *present_fp;
     volatile uint32_t *notify;              /* the GPU's frame counter */
+    SceGxmTexture blank;                    /* bound for untextured draws: the draw program always samples */
     uint32_t submitted;                     /* frames ended */
     pthread_mutex_t gpu_lock;               /* the context: one thread at a time */
 } dev = { .gpu_lock = PTHREAD_MUTEX_INITIALIZER };
@@ -485,6 +486,13 @@ int dhdr_device_init(const DhdrDeviceDesc *d) {
         ring.base[i] = pool_alloc(&mainmem, RING_BYTES, 4096);
         if (!ring.base[i]) return 0;
     }
+    /* An 8 x 8 transparent texture for draws without one. The draw program reads unit 0 on every
+       pixel (its reads are outside branches), so unit 0 must always hold a real texture: on the Vita an
+       unset unit points the GPU at address 0. */
+    void *blank = pool_alloc(&cdram, 8 * 8 * 4, 256);
+    if (!blank) return 0;
+    memset(blank, 0, 8 * 8 * 4);
+    GXM_CHECK(sceGxmTextureInitLinear(&dev.blank, blank, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 8, 8, 1));
     dev.notify = sceGxmGetNotificationRegion();
     *dev.notify = 0;
     if (!programs_create()) { gxm_log("gxm: programs could not be made"); return 0; }
@@ -815,7 +823,7 @@ static void draw_pass(DhdrNative *n, const DhdrPicture *p, const DhdrCommand *k,
     }
     sceGxmSetVertexProgram(dev.context, dev.draw_vp);
     sceGxmSetFragmentProgram(dev.context, fp);
-    if (bind) sceGxmSetFragmentTexture(dev.context, 0, bind);
+    GXM_CHECK(sceGxmSetFragmentTexture(dev.context, 0, bind ? bind : &dev.blank));
     sceGxmSetFrontDepthFunc(dev.context, depth_on ? depth_funcs[depth_fn & 7] : SCE_GXM_DEPTH_FUNC_ALWAYS);
     sceGxmSetFrontDepthWriteEnable(dev.context, depth_on && depth_write ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
     uint32_t T = t->scale ? t->scale : 1;
@@ -1011,8 +1019,12 @@ static int scan_out(DhdrNative *n, const DhdrPicture *p) {
     return 1;
 }
 
+static int first_pictures = 2;   /* the first pictures log each step (a hang then names its step) */
+#define TRACE(...) do { if (first_pictures > 0) gxm_log(__VA_ARGS__); } while (0)
+
 int dhdr_native_picture(DhdrNative *n, const DhdrPicture *p, DhdrPictureResult *out) {
     if (!n || !p || !out || p->size != sizeof(DhdrPicture)) return 0;
+    TRACE("trace: picture %u commands, %u vertices", (unsigned)p->command_count, (unsigned)p->vertex_count);
     memset(out, 0, sizeof *out);
     pthread_mutex_lock(&dev.gpu_lock);
     /* the ring slot this frame writes: the GPU must be done with its last use */
@@ -1023,6 +1035,7 @@ int dhdr_native_picture(DhdrNative *n, const DhdrPicture *p, DhdrPictureResult *
     if (p->movie_on && p->movie) log_once(&unsupported_seen, 16, "movies (the picture keeps the circuit's)");
     for (uint32_t i = 0; i < p->command_count; i++) {
         const DhdrCommand *k = &p->commands[i];
+        TRACE("trace: command %u kind %u target %d", (unsigned)i, (unsigned)k->kind, (int)k->target);
         switch (k->kind) {
         case DHDR_CMD_DRAW: draw(n, p, k, out); break;
         case DHDR_CMD_COPY: copy(n, k, out); break;
@@ -1032,7 +1045,9 @@ int dhdr_native_picture(DhdrNative *n, const DhdrPicture *p, DhdrPictureResult *
         }
     }
     scene_end(n);
+    TRACE("trace: commands done, scanout");
     out->shown = (uint32_t)scan_out(n, p);
+    TRACE("trace: scanout done");
     out->display_width = n->display_w;
     out->display_height = n->display_h;
     pthread_mutex_unlock(&dev.gpu_lock);
@@ -1163,7 +1178,10 @@ int dhdr_present_exact(DhdrSurface *s, DhdrExact *x, const uint32_t *pixels, uin
 
 void gxm_present_picture(DhdrNative *n) {
     pthread_mutex_lock(&dev.gpu_lock);
+    TRACE("trace: present");
     present_frame(n, 0);
+    TRACE("trace: present done");
+    if (first_pictures > 0) first_pictures--;
     pthread_mutex_unlock(&dev.gpu_lock);
 }
 
